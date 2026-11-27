@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Idempotent Payments · playground</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo" aria-hidden="true">↺</div>
+      <div>
+        <h1>Idempotent Payments</h1>
+        <p>A playground for retries, duplicates and failures in a payments API.</p>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <div class="health" title="Dependencies of the API">
+        <span><i id="h-postgres" class="dot"></i>Postgres</span>
+        <span><i id="h-redis" class="dot"></i>Redis</span>
+      </div>
+      <button id="toggle-guide" class="ghost" type="button">Guide</button>
+      <button id="reset" class="ghost" type="button" title="Restore balances, delete payments and keys, zero the counters">Reset demo</button>
+    </div>
+  </header>
+
+  <section id="guide" class="guide">
+    <div class="guide-intro">
+      <h2>What is this?</h2>
+      <p>
+        A fake payments API. Every <code>POST /payments</code> calls a simulated card processor that <strong>moves money</strong>,
+        debits the account and records the payment. Networks fail, so clients retry. To make retries safe, the client sends an
+        <code>Idempotency-Key</code> header: one unique ID per operation, reused on every retry of that operation.
+      </p>
+      <p>
+        The server remembers each key. A repeated key gets the <strong>original response back</strong> instead of a new charge.
+        The number to watch is <strong>charges at the processor</strong> versus <strong>unique keys sent</strong>: if there are more charges than keys, someone paid twice.
+      </p>
+    </div>
+    <ol class="scenarios">
+      <li>
+        <div><b>See the problem</b><span>Idempotency off, 10 identical requests at once. Expect 10 charges for one key.</span></div>
+        <button class="run" data-scenario="problem" type="button">Run</button>
+      </li>
+      <li>
+        <div><b>See the fix</b><span>Idempotency on, same thing. Expect 1 charge, the rest answered with 409 (in progress).</span></div>
+        <button class="run" data-scenario="fix" type="button">Run</button>
+      </li>
+      <li>
+        <div><b>Reuse a key by mistake</b><span>Pay, then reuse the key with another amount. Expect 422 and no second charge.</span></div>
+        <button class="run" data-scenario="mismatch" type="button">Run</button>
+      </li>
+      <li>
+        <div><b>Break things</b><span>Pick a failure under <em>Server settings</em>, send, switch it back to <em>None</em> and press Retry. Compare the Redis and Postgres stores.</span></div>
+      </li>
+    </ol>
+  </section>
+
+  <div id="fault-banner" class="fault-banner" hidden></div>
+
+  <main>
+    <div class="col">
+      <section class="card">
+        <header><h2>Payment request</h2><p>What the client sends.</p></header>
+        <label for="account">Account</label>
+        <select id="account"></select>
+        <div class="grid-2">
+          <div>
+            <label for="amount">Amount</label>
+            <div class="input-prefix"><span>$</span><input id="amount" type="number" min="0.01" step="0.01" value="25.00" /></div>
+          </div>
+          <div>
+            <label for="description">Description</label>
+            <input id="description" value="Concert ticket" />
+          </div>
+        </div>
+        <label for="key">Idempotency-Key</label>
+        <div class="input-action">
+          <input id="key" class="mono" spellcheck="false" />
+          <button id="new-key" type="button" title="Generate a new key">New key</button>
+        </div>
+        <p class="hint">Generated once per operation by the client and reused on every retry of that same operation.</p>
+      </section>
+
+      <section class="card">
+        <header><h2>Send</h2><p>Each button simulates a different client behavior.</p></header>
+        <div class="actions">
+          <button id="send" class="action primary" type="button">
+            <b>Send new payment</b><span>Fresh key, sent once.</span>
+          </button>
+          <button id="retry" class="action" type="button">
+            <b>Retry</b><span>Same key and body, like a client whose request timed out.</span>
+          </button>
+          <div class="action parallel">
+            <button id="parallel" type="button">
+              <b>Send in parallel</b><span>N copies at the same instant with the same key, like a double click.</span>
+            </button>
+            <label class="n"><span>N</span><input id="n" type="number" min="2" max="200" value="10" aria-label="Number of parallel requests" /></label>
+          </div>
+          <button id="other-amount" class="action" type="button">
+            <b>Same key, different amount</b><span>A buggy client reusing a key. Should be rejected with 422.</span>
+          </button>
+        </div>
+      </section>
+
+      <section class="card">
+        <header><h2>Server settings</h2><p>Applied live, no restart needed.</p></header>
+
+        <label class="switch">
+          <input id="cfg-enabled" type="checkbox" />
+          <span class="track"></span>
+          <span class="switch-text"><b>Idempotency middleware</b><span>When off, every request runs, duplicates included.</span></span>
+        </label>
+        <label class="switch">
+          <input id="cfg-proc-idem" type="checkbox" />
+          <span class="track"></span>
+          <span class="switch-text"><b>Processor deduplicates by key</b><span>The external processor refuses to charge the same reference twice. The last line of defense.</span></span>
+        </label>
+
+        <label>Key store</label>
+        <div class="segmented" role="radiogroup">
+          <input type="radio" name="store" id="store-redis" value="redis" /><label for="store-redis">Redis</label>
+          <input type="radio" name="store" id="store-postgres" value="postgres" /><label for="store-postgres">Postgres</label>
+        </div>
+        <p id="store-hint" class="hint"></p>
+
+        <label for="cfg-latency">Processor latency <output id="latency-value"></output></label>
+        <input id="cfg-latency" type="range" min="0" max="3000" step="50" />
+
+        <label>Failure injection</label>
+        <div class="faults">
+          <label class="fault"><input type="radio" name="fault" value="none" /><span><b>None</b>Everything works.</span></label>
+          <label class="fault"><input type="radio" name="fault" value="processor_error" /><span><b>Processor error</b>The processor fails and the API answers 502. Errors are not cached, so a retry runs again.</span></label>
+          <label class="fault"><input type="radio" name="fault" value="crash_after_effect" /><span><b>Crash after charging</b>The server charges, commits and dies before answering. The worst possible moment.</span></label>
+          <label class="fault"><input type="radio" name="fault" value="redis_down" /><span><b>Redis down</b>The key store stops answering. With fail-closed the API answers 503.</span></label>
+        </div>
+
+        <div class="env">
+          <div class="env-title">From environment variables <span>(restart to change)</span></div>
+          <div id="env-chips" class="chips"></div>
+        </div>
+      </section>
+    </div>
+
+    <div class="col">
+      <section class="stats">
+        <div class="stat" id="stat-charges">
+          <span class="stat-label">Charges at processor</span>
+          <b id="m-charges">0</b>
+          <span class="stat-hint">Times money actually moved.</span>
+        </div>
+        <div class="stat">
+          <span class="stat-label">Unique keys sent</span>
+          <b id="m-keys">0</b>
+          <span class="stat-hint">Distinct operations the client meant to do.</span>
+        </div>
+        <div class="stat">
+          <span class="stat-label">Processor calls</span>
+          <b id="m-calls">0</b>
+          <span class="stat-hint">Including failed attempts.</span>
+        </div>
+        <div class="stat">
+          <span class="stat-label">Requests received</span>
+          <b id="m-requests">0</b>
+          <span class="stat-hint">On protected endpoints.</span>
+        </div>
+      </section>
+      <div id="verdict" class="verdict neutral">Send a payment to start.</div>
+
+      <section class="card">
+        <header class="row-header">
+          <div><h2>Live log</h2><p>Every response the browser got, newest first.</p></div>
+          <button id="clear-log" class="ghost small" type="button">Clear</button>
+        </header>
+        <div class="legend">
+          <span class="tag t-new">New charge</span>
+          <span class="tag t-replay">Replay</span>
+          <span class="tag t-progress">In progress</span>
+          <span class="tag t-reject">Rejected</span>
+          <span class="tag t-error">Error</span>
+        </div>
+        <div class="log-wrap">
+          <table class="log">
+            <thead><tr><th>Time</th><th>Key</th><th>Status</th><th>Outcome</th><th class="num">Duration</th></tr></thead>
+            <tbody id="log-body"></tbody>
+          </table>
+          <div id="log-empty" class="empty">Nothing yet. Try one of the scenarios above.</div>
+        </div>
+      </section>
+
+      <div class="grid-2 gap">
+        <section class="card">
+          <header><h2>Balances</h2><p>Each account starts with $1,000.00.</p></header>
+          <div id="accounts" class="balances"></div>
+        </section>
+        <section class="card">
+          <header><h2>Payments</h2><p>Latest 15 rows of the payments table.</p></header>
+          <div class="table-wrap">
+            <table class="payments">
+              <thead><tr><th>Key</th><th class="num">Amount</th><th>Status</th><th>Processor ref</th></tr></thead>
+              <tbody id="payments"></tbody>
+            </table>
+            <div id="payments-empty" class="empty">No payments yet.</div>
+          </div>
+        </section>
+      </div>
+
+      <section class="card">
+        <header><h2>What the responses mean</h2><p>The contract the middleware implements.</p></header>
+        <dl class="glossary">
+          <div><dt><span class="tag t-new">201</span></dt><dd>New key: the payment ran and the response was stored.</dd></div>
+          <div><dt><span class="tag t-replay">201 replay</span></dt><dd>Known key, same request: the stored response is returned with <code>Idempotent-Replayed: true</code>. No new charge.</dd></div>
+          <div><dt><span class="tag t-progress">409</span></dt><dd>Another request with this key is still running. Retry after <code>Retry-After</code> seconds.</dd></div>
+          <div><dt><span class="tag t-reject">422</span></dt><dd>The key was already used with a different body, or the account has insufficient funds. 4xx responses are stored too.</dd></div>
+          <div><dt><span class="tag t-reject">400</span></dt><dd>The <code>Idempotency-Key</code> header is missing or invalid.</dd></div>
+          <div><dt><span class="tag t-error">502</span></dt><dd>The processor failed. Not stored: a retry runs again.</dd></div>
+          <div><dt><span class="tag t-error">503</span></dt><dd>The key store is down and the server is in fail-closed mode. Nothing is charged.</dd></div>
+          <div><dt><span class="tag t-error">dropped</span></dt><dd>The connection closed with no response (simulated crash). The client can't know whether it paid.</dd></div>
+        </dl>
+      </section>
+    </div>
+  </main>
+
+  <footer>
+    Built with Hono, Postgres and Redis. Try <code>pnpm idemcheck</code> for a load test against this server.
+  </footer>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
